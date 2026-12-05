@@ -770,6 +770,13 @@ class ThermostatDial(Gtk.DrawingArea):
 class Controller:
     def __init__(self):
         self.auto = False
+        # 🤖 AUTONOMOUS I.C.E. — OFF at every launch (never persisted). Only when the user flips the
+        # switch does I.C.E. act on its own: fan → room hook → CPU cap → ₿itcoin Core backoff.
+        self.autonomous = False
+        self._hot = self._cold = 0            # consecutive ticks over / well under the target
+        self._fan_forced = False              # the ladder pushed the fan to 100 %
+        self._room_t = self._core_t = 0.0     # last room-hook call / last Core step (rate limits)
+        self._core_user_level = None          # the Core resource level before the ladder touched it
         self.target = 80
         self._applying = False
         self._syncing = False
@@ -846,8 +853,18 @@ class Controller:
         box.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 4)
         thead = Gtk.Label(); thead.set_markup("<b>🌡 Thermostat</b> — one target temperature, three ways to set it")
         thead.set_xalign(0); box.pack_start(thead, False, False, 0)
-        self.auto_chk = Gtk.CheckButton(label="Auto-cool ON — hold the CPU at/under the target")
+        # ── 🤖 master switch: autonomous I.C.E. — OFF by default, clearly labelled ──
+        arow = Gtk.Box(spacing=8)
+        self.auton_sw = Gtk.Switch(); self.auton_sw.set_active(False); self.auton_sw.set_valign(Gtk.Align.CENTER)
+        self.auton_sw.connect("notify::active", self._on_autonomous)
+        arow.pack_start(self.auton_sw, False, False, 0)
+        self.auton_lbl = Gtk.Label(xalign=0); self.auton_lbl.set_line_wrap(True)
+        arow.pack_start(self.auton_lbl, True, True, 0)
+        box.pack_start(arow, False, False, 0)
+        self._paint_autonomous()
+        self.auto_chk = Gtk.CheckButton(label="Auto-cool — hold the CPU at/under the target (step 3 of the ladder)")
         self.auto_chk.connect("toggled", self._on_auto)
+        self.auto_chk.set_sensitive(False)                 # only meaningful while 🤖 autonomous is ON
         box.pack_start(self.auto_chk, False, False, 0)
 
         trow = Gtk.Box(spacing=14)
@@ -1403,7 +1420,89 @@ class Controller:
         self.status.set_text(f"Turbo boost {'on' if c.get_active() else 'off'}")
 
     def _on_auto(self, c):
-        self.auto = c.get_active()
+        self.auto = c.get_active() and self.autonomous
+
+    # ── 🤖 autonomous I.C.E. — the escalation ladder ─────────────────────────────────────────
+    # Runs ONLY while the master switch is ON. While the CPU is over the thermostat target it
+    # escalates one rung at a time, and climbs back down in reverse as the CPU cools:
+    #   1 fan → 100 %            (when the platform exposes PWM)
+    #   2 room hook              /etc/ice-room-hook `cool <now> <target>` — your HVAC / smart-plug
+    #   3 CPU performance cap    −5 % per tick, floor 20 % (the classic auto-cool)
+    #   4 ₿itcoin Core backoff   bankon-core-resources.py one level down, LIVE levers only
+    #                            (cores · CPU quota · network pause) — bitcoin.conf is never touched
+    ROOM_HOOK = "/etc/ice-room-hook"
+    CORE_TOOL = os.path.join(_REAL_HOME, "bankon-tools", "bankon-core-resources.py")
+
+    def _core(self, *args):
+        try:
+            out = subprocess.run([sys.executable, self.CORE_TOOL, *args],
+                                 capture_output=True, text=True, timeout=30).stdout
+            return json.loads(out or "{}")
+        except Exception as e:
+            return {"error": str(e)}
+
+    def _on_autonomous(self, sw, *_):
+        self.autonomous = sw.get_active()
+        self.auto_chk.set_sensitive(self.autonomous)
+        if self.autonomous:
+            self.auto_chk.set_active(True)
+            self._hot = self._cold = 0
+            self.status.set_text("🤖 autonomous I.C.E. ON — fan → room hook → CPU cap → ₿itcoin Core backoff (and back as it cools)")
+        else:
+            self.auto_chk.set_active(False); self.auto = False
+            # hand back everything the ladder took, immediately and visibly
+            if self._fan_forced:
+                fan_auto(); self._fan_forced = False
+            if self._core_user_level is not None:
+                self._core("set", str(self._core_user_level), "--live-only"); self._core_user_level = None
+            self.status.set_text("🤖 autonomous I.C.E. OFF — manual controls only (the default)")
+        self._paint_autonomous()
+
+    def _paint_autonomous(self):
+        on = self.autonomous
+        self.auton_lbl.set_markup(
+            f"<b>🤖 Autonomous I.C.E.</b> — <span foreground='{'#16C784' if on else '#9aa4ad'}' weight='bold'>"
+            f"{'ON' if on else 'OFF (default)'}</span>  · when ON, over the target it escalates on its own: "
+            "fan → room hook → CPU cap → ₿itcoin Core backoff, and steps back as it cools")
+
+    def _ladder(self, t):
+        now = time.time()
+        over, cool = t > self.target, t < self.target - 8
+        self._hot = self._hot + 1 if over else 0
+        self._cold = self._cold + 1 if cool else 0
+        cap = int(self.scale.get_value())
+        msg = None
+        if over:
+            if fan_can_control() and not self._fan_forced:                         # 1 · fan
+                set_fan_pct(100); self._fan_forced = True; msg = "fan → 100 %"
+            elif os.access(self.ROOM_HOOK, os.X_OK) and self._hot >= 4 and now - self._room_t > 60:   # 2 · room
+                subprocess.Popen([self.ROOM_HOOK, "cool", f"{t:.0f}", str(self.target)]); self._room_t = now
+                msg = "room hook → cool"
+            elif self.auto and cap > 20 and self._hot >= 8:                         # 3 · CPU cap
+                new = max(20, cap - 5); self._set_pct(new); msg = f"CPU cap → {new} %"
+            elif self._hot >= 20 and now - self._core_t > 60:                       # 4 · Core backoff
+                st = self._core("get"); lvl = int(st.get("level", 4))
+                if self._core_user_level is None:
+                    self._core_user_level = lvl
+                if lvl > 0:
+                    r = self._core("set", str(lvl - 1), "--live-only"); self._core_t = now
+                    msg = f"₿itcoin Core → {r.get('icon', '')} {r.get('name', lvl - 1)} (live backoff)"
+        elif cool and self._cold >= 40:                                              # ≥ 60 s well under target
+            if self._core_user_level is not None and now - self._core_t > 120:      # Core first
+                st = self._core("get"); lvl = int(st.get("level", 4))
+                if lvl < self._core_user_level:
+                    r = self._core("set", str(lvl + 1), "--live-only"); self._core_t = now
+                    msg = f"₿itcoin Core → {r.get('icon', '')} {r.get('name', lvl + 1)} (restoring)"
+                else:
+                    self._core_user_level = None
+            elif self.auto and cap < 100:                                            # then the cap
+                new = min(100, cap + 3); self._set_pct(new); msg = f"CPU cap → {new} %"
+            elif self._fan_forced:                                                   # then the fan
+                fan_auto(); self._fan_forced = False; msg = "fan → auto"
+                if os.access(self.ROOM_HOOK, os.X_OK):
+                    subprocess.Popen([self.ROOM_HOOK, "ok", f"{t:.0f}", str(self.target)])
+        if msg:
+            self.status.set_text(f"🤖 {t:.0f}°C vs {self.target}°C · {msg}")
 
     def _set_target(self, value, *_):
         """Single source of truth for the thermostat — keeps dial, slider and
@@ -1567,16 +1666,8 @@ class Controller:
         if getattr(self, "_bi", None):           # blackICE perimeter watch (every tick while armed)
             self._bi_tick()
 
-        if self.auto and t is not None:
-            cur = int(self.scale.get_value())
-            new = cur
-            if t > self.target and cur > 20:
-                new = max(20, cur - 5)
-            elif t < self.target - 6 and cur < 100:
-                new = min(100, cur + 3)
-            if new != cur:
-                self._set_pct(new)
-                self.status.set_text(f"Auto-cool: {t:.0f}°C vs {self.target}°C → {new}%")
+        if self.autonomous and t is not None:
+            self._ladder(t)
 
         return True  # keep the GLib timeout running
 
