@@ -1025,6 +1025,13 @@ class Controller:
         sb.set_tooltip_text("TRUE shred .history — N overwrite passes + a final zero pass, then unlink")
         sb.connect("clicked", lambda _b: self._clear_history(True))
         ddr2.pack_start(sb, False, False, 0)
+        nb = Gtk.Button(label="🔥 shred net + log")
+        nb.set_tooltip_text("ONE action for every local record of who this node talked to: the Qt evidence trail, "
+                            "the Console's addrman census + measured-fast index, and the net lines of debug.log "
+                            "(rotated out, then shredded; the live file is truncated — Core holds it). "
+                            "peers.dat and favourites stay. Runs in the Console: POST /api/hygiene/net-shred")
+        nb.connect("clicked", self._shred_net)
+        ddr2.pack_start(nb, False, False, 0)
         box.pack_start(ddr2, False, False, 0)
 
         # ── BANKON_VAULT — frozen (very-cold) storage: signs ONLY while AIRGAP is up ──
@@ -1125,6 +1132,34 @@ class Controller:
                                 text=f"🕘 .history — every .bitcoin ever seen ({len(lines)})")
         dlg.format_secondary_text("\n".join(lines) or "(empty)")
         dlg.run(); dlg.destroy()
+
+    def _shred_net(self, _b):
+        n = int(self.shred_spin.get_value())
+        d = Gtk.MessageDialog(transient_for=self.win, message_type=Gtk.MessageType.WARNING,
+                              buttons=Gtk.ButtonsType.OK_CANCEL,
+                              text=f"SHRED every local record of who this node talked to ({n} passes)?")
+        d.format_secondary_text("Qt evidence trail · Console addrman census + fast index · debug.log net lines "
+                                "(rotated out and shredded; the live file is truncated). peers.dat and favourites are kept.")
+        ok = d.run() == Gtk.ResponseType.OK
+        d.destroy()
+        if not ok:
+            return
+        self.status.set_text(f"🔥 shredding network activity ({n} passes)…")
+        def work():
+            import urllib.request
+            try:
+                req = urllib.request.Request("http://127.0.0.1:8090/api/hygiene/net-shred",
+                                             data=json.dumps({"passes": n}).encode(),
+                                             headers={"content-type": "application/json"})
+                with urllib.request.urlopen(req, timeout=1800) as r:
+                    res = json.loads(r.read().decode())
+                msg = (f"🔥 shredded {len(res.get('shredded', []))} file(s), {res.get('passes')} passes."
+                       if res.get("ok") else f"shred failed: {res.get('error') or res.get('failed')}")
+            except Exception as e:
+                msg = f"console unreachable — start ₿ANKON first ({str(e)[:60]})"
+            GLib.idle_add(self.status.set_text, msg)
+        import threading
+        threading.Thread(target=work, daemon=True).start()
 
     def _clear_history(self, shred):
         if not os.path.exists(DDH_FILE):
